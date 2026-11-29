@@ -492,3 +492,107 @@ describe("fromRaw / toRaw", () => {
     expect(() => Puzzle.fromBytes(new Uint8Array(10))).toThrow(PuzError);
   });
 });
+
+describe("custom sections", () => {
+  it("stores text and bytes that survive a round trip", () => {
+    const p = samplePuzzle();
+    p.setSection("XTRA", JSON.stringify({ shaded: [1, 2], note: "caf\u00e9 \u2014 \ud83e\udde9" }));
+    p.setSection("BYTE", new Uint8Array([0, 1, 255]));
+    const q = roundTrip(p);
+    expect(q.sectionTitles).toEqual(["XTRA", "BYTE"]);
+    expect(JSON.parse(q.getSectionText("XTRA")!)).toEqual({
+      shaded: [1, 2],
+      note: "caf\u00e9 \u2014 \ud83e\udde9",
+    });
+    expect(q.getSection("BYTE")).toEqual(new Uint8Array([0, 1, 255]));
+    expect(q.getSection("NOPE")).toBeUndefined();
+    expect(q.getSectionText("NOPE")).toBeUndefined();
+  });
+
+  it("replaces, removes and keeps custom sections alongside managed ones", () => {
+    const p = samplePuzzle();
+    p.setSection("XTRA", "one");
+    p.setSection("XTRA", "two");
+    p.setSquareValue(0, "A");
+    p.checkSquare(0);
+    p.setCircled(1, true);
+    const q = roundTrip(p);
+    expect(q.sectionTitles).toEqual(["XTRA", "GEXT"]);
+    expect(q.getSectionText("XTRA")).toBe("two");
+    expect(q.clone().getSectionText("XTRA")).toBe("two");
+    expect(q.removeSection("XTRA")).toBe(true);
+    expect(q.removeSection("XTRA")).toBe(false);
+    expect(roundTrip(q).sectionTitles).toEqual(["GEXT"]);
+  });
+
+  it("returns a copy, so changing it doesn't change the puzzle", () => {
+    const p = samplePuzzle();
+    p.setSection("BYTE", new Uint8Array([1, 2, 3]));
+    p.getSection("BYTE")![0] = 9;
+    expect(p.getSection("BYTE")).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it("gives the current data for managed sections", () => {
+    const p = samplePuzzle();
+    expect(p.getSection("GEXT")).toBeUndefined();
+    p.setCircled(0, true);
+    expect(p.getSection("GEXT")![0]).toBe(SquareFlag.CIRCLED);
+  });
+
+  it.each<[string, () => void, RegExp]>([
+    ["a short title", () => samplePuzzle().setSection("ABC", "x"), /4 printable ASCII/],
+    ["a non-ASCII title", () => samplePuzzle().setSection("AB\u00e9D", "x"), /4 printable ASCII/],
+    ["a managed section", () => samplePuzzle().setSection("GEXT", "x"), /managed by Puzzle/],
+    ["removing a managed section", () => samplePuzzle().removeSection("LTIM"), /managed by Puzzle/],
+    ["too much data", () => samplePuzzle().setSection("XTRA", new Uint8Array(65536)), /too large/],
+  ])("rejects %s", (_name, run, message) => {
+    expect(run).toThrow(PuzError);
+    expect(run).toThrow(message);
+  });
+});
+
+describe("alternate answers", () => {
+  it("accepts an alternate entry as correct, ignoring case", () => {
+    const p = samplePuzzle();
+    const wrong = p.getSquare(0).solution === "Z" ? "Y" : "Z";
+    p.setSquareValue(0, wrong);
+    expect(p.isCorrect(0)).toBe(false);
+    p.setAlternateAnswers(0, [wrong.toLowerCase(), "ZZ/TOP"]);
+    expect(p.getAlternateAnswers(0)).toEqual([wrong, "ZZ/TOP"]);
+    expect(p.isCorrect(0)).toBe(true);
+    expect(p.checkSquare(0)).toEqual({ checked: [0], incorrect: [] });
+    p.setSquareValue(0, "zz/top");
+    expect(p.isCorrect(0)).toBe(true);
+    expect(p.clone().isCorrect(0)).toBe(true);
+    p.setAlternateAnswers(0, []);
+    expect(p.getAlternateAnswers(0)).toEqual([]);
+    expect(p.isCorrect(0)).toBe(false);
+  });
+
+  it("lets a square be correct when left empty", () => {
+    const p = samplePuzzle();
+    p.revealPuzzle();
+    p.setSquareValue(0, "", { force: true });
+    expect(p.isFilled).toBe(false);
+    expect(p.isSolved).toBe(false);
+    p.setAlternateAnswers(0, [""]);
+    expect(p.isCorrect(0)).toBe(true);
+    expect(p.isFilled).toBe(true);
+    expect(p.isSolved).toBe(true);
+    // Empty squares are still skipped by check.
+    expect(p.checkSquare(0)).toEqual({ checked: [], incorrect: [] });
+  });
+
+  it("isn't written to the file", () => {
+    const p = samplePuzzle();
+    p.setAlternateAnswers(0, ["Q"]);
+    expect(p.toBytes()).toEqual(samplePuzzle().toBytes());
+    expect(roundTrip(p).getAlternateAnswers(0)).toEqual([]);
+  });
+
+  it("rejects blocks", () => {
+    const p = samplePuzzle();
+    const block = p.getSquares().find((s) => s.isBlock)!;
+    expect(() => p.setAlternateAnswers(block.index, ["A"])).toThrow(PuzError);
+  });
+});

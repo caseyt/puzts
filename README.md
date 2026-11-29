@@ -138,6 +138,24 @@ puzzle.checksums;
 // { valid: false, mismatches: [{ name: "section:LTIM", stored: 84, computed: 12380 }] }
 ```
 
+## Custom sections
+
+A `.puz` file can carry extra named sections, and software ignores the ones it doesn't know. Use a custom section for data the format has no place for, such as shaded squares or the puzzle's source. Custom sections are kept when a file is loaded and saved.
+
+| Name                      | Arguments                        | Returns                   | Description                                                    |
+| ------------------------- | -------------------------------- | ------------------------- | -------------------------------------------------------------- |
+| `getSection(title)`       | `string`                         | `Uint8Array \| undefined` | A copy of the section's data, or `undefined` if there is none. |
+| `getSectionText(title)`   | `string`                         | `string \| undefined`     | The section's data decoded as UTF-8.                           |
+| `setSection(title, data)` | `string`, `Uint8Array \| string` |                           | Add or replace a custom section. A string is stored as UTF-8.  |
+| `removeSection(title)`    | `string`                         | `boolean`                 | Remove a custom section. Returns whether there was one.        |
+
+A title is four printable ASCII characters and the data is at most 65535 bytes; anything else throws `PuzError`. The sections `Puzzle` manages itself (`GEXT`, `LTIM`, `GRBS`, `RTBL`, `RUSR`) can be read with `getSection` but not set or removed.
+
+```ts
+puzzle.setSection("XTRA", JSON.stringify({ shaded: [3, 4, 5] }));
+const extras = JSON.parse(puzzle.getSectionText("XTRA") ?? "{}");
+```
+
 ## Grid and clues
 
 Methods and properties of a `Puzzle` for looking up squares and clues. An index outside the grid throws `RangeError`.
@@ -221,6 +239,17 @@ Methods of a `Puzzle` that compare values with the solution. They throw `PuzLock
 | `[revealSquares(indexes)](#revealing)` | `Iterable<number>`      | `number[]`                    | Reveal several squares.                          |
 | `[revealClue(clue)](#revealing)`       | `{ direction, number }` | `number[]`                    | Reveal every square in a clue.                   |
 | `[revealPuzzle()](#revealing)`         |                         | `number[]`                    | Reveal every square.                             |
+
+### Alternate answers
+
+Some puzzles accept more than one entry in a square, or accept a square left empty. The `.puz` format stores one answer per square, so alternates are set in code and are not saved: keep them in a [custom section](#custom-sections) and set them again after loading.
+
+| Name                                  | Arguments                     | Returns             | Description                                                                           |
+| ------------------------------------- | ----------------------------- | ------------------- | ------------------------------------------------------------------------------------- |
+| `setAlternateAnswers(index, answers)` | `number`, `readonly string[]` |                     | Extra entries to accept in a square. `""` accepts an empty square. `[]` removes them. |
+| `getAlternateAnswers(index)`          | `number`                      | `readonly string[]` | The square's alternates, uppercased.                                                  |
+
+Alternates are matched ignoring case and are used by `isCorrect`, `isSolved` and the check methods. A square that accepts `""` also counts as filled for `isFilled`. Reveal still fills in the solution.
 
 ### Checking
 

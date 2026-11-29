@@ -1,7 +1,7 @@
 import { base64ToBytes, bytesToBase64 } from "./base64.js";
 import type { ChecksumReport } from "./checksum.js";
 import { BLOCK, SquareFlag, EMPTY, PuzzleType, SectionTitle, SolutionState } from "./constants.js";
-import { encodingForVersion } from "./encoding.js";
+import { decode, encode, encodingForVersion } from "./encoding.js";
 import { PuzError, PuzLockedError } from "./errors.js";
 import {
   type Direction,
@@ -120,6 +120,8 @@ const KNOWN_SECTIONS: readonly string[] = [
   SectionTitle.GEXT,
   SectionTitle.RUSR,
 ];
+/** Sections whose contents come from the puzzle's own state. */
+const MANAGED_SECTIONS = KNOWN_SECTIONS;
 
 /**
  * A crossword puzzle loaded from (or destined for) an Across Lite .puz file.
@@ -145,6 +147,8 @@ export class Puzzle {
   #timerStartedAt: number | undefined;
   /** Section titles present in the original file. */
   #originalSections: Set<string>;
+  /** Extra accepted entries per square, uppercased. Not part of the file. */
+  #alternates = new Map<number, string[]>();
 
   private constructor(raw: RawPuz, checksums: ChecksumReport, now: number) {
     this.checksums = checksums;
@@ -327,6 +331,7 @@ export class Puzzle {
     copy.#flags = this.#flags.slice();
     copy.#timerMs = this.#timerMs;
     copy.#timerStartedAt = this.#timerStartedAt;
+    copy.#alternates = new Map(this.#alternates);
     return copy;
   }
 
@@ -379,6 +384,56 @@ export class Puzzle {
   /** Names of extra sections in the file (GEXT, LTIM, ...), in file order. */
   get sectionTitles(): readonly string[] {
     return this.#raw.sections.map((s) => s.title);
+  }
+
+  /**
+   * The data of an extra section, or `undefined` if the file has none with this title.
+   * For the sections this class manages (GEXT, LTIM, GRBS, RTBL, RUSR) this is the data
+   * that would be written now.
+   */
+  getSection(title: string): Uint8Array | undefined {
+    const sections = MANAGED_SECTIONS.includes(title) ? this.toRaw().sections : this.#raw.sections;
+    return sections.find((s) => s.title === title)?.data.slice();
+  }
+
+  /** An extra section's data decoded as UTF-8 text, or `undefined` if there is none. */
+  getSectionText(title: string): string | undefined {
+    const data = this.getSection(title);
+    return data ? decode(data, "utf-8") : undefined;
+  }
+
+  /**
+   * Add or replace a custom section, for data the .puz format has no place for. Other
+   * software ignores sections it doesn't know. A string is stored as UTF-8.
+   *
+   * @param title Four printable ASCII characters. The sections this class manages
+   *   (GEXT, LTIM, GRBS, RTBL, RUSR) can't be set.
+   * @param data At most 65535 bytes.
+   */
+  setSection(title: string, data: Uint8Array | string): void {
+    if (!/^[\x20-\x7e]{4}$/.test(title)) {
+      throw new PuzError(`Section title must be 4 printable ASCII characters, got "${title}"`);
+    }
+    if (MANAGED_SECTIONS.includes(title)) {
+      throw new PuzError(`Section ${title} is managed by Puzzle and can't be set directly`);
+    }
+    const bytes = typeof data === "string" ? encode(data, "utf-8") : data.slice();
+    if (bytes.length > 0xffff) {
+      throw new PuzError(`Section ${title} is too large: ${bytes.length} bytes (max 65535)`);
+    }
+    const existing = this.#raw.sections.find((s) => s.title === title);
+    if (existing) existing.data = bytes;
+    else this.#raw.sections.push({ title, data: bytes });
+  }
+
+  /** Remove a custom section. Returns whether there was one. */
+  removeSection(title: string): boolean {
+    if (MANAGED_SECTIONS.includes(title)) {
+      throw new PuzError(`Section ${title} is managed by Puzzle and can't be removed directly`);
+    }
+    const before = this.#raw.sections.length;
+    this.#raw.sections = this.#raw.sections.filter((s) => s.title !== title);
+    return this.#raw.sections.length !== before;
   }
 
   // ---------------------------------------------------------------------------------------
@@ -511,9 +566,17 @@ export class Puzzle {
     }
   }
 
-  /** `true` when every letter square has an entry. */
+  /**
+   * `true` when every letter square has an entry. A square that is correct when empty
+   * (see {@link setAlternateAnswers}) counts as filled.
+   */
   get isFilled(): boolean {
-    return this.#numbering.squares.every((s) => s.isBlock || this.#values[s.index] !== "");
+    return this.#numbering.squares.every(
+      (s) =>
+        s.isBlock ||
+        this.#values[s.index] !== "" ||
+        this.#alternates.get(s.index)?.includes("") === true,
+    );
   }
 
   /** `true` when every letter square is filled in correctly. */
@@ -524,11 +587,34 @@ export class Puzzle {
 
   /**
    * Whether a square's entry is correct. Rebus squares accept either the full answer or
-   * its first letter, as Across Lite does. Empty squares are not correct.
+   * its first letter, as Across Lite does. Empty squares are not correct, unless ""
+   * is one of the square's {@link setAlternateAnswers alternate answers}.
    */
   isCorrect(index: number): boolean {
     this.#requireSolution();
     return this.#isCorrect(this.#check(index));
+  }
+
+  /**
+   * Extra entries to accept as correct in a square, besides its solution. Include "" for
+   * a square that is also correct when left empty. Matching ignores case.
+   *
+   * The .puz format has one answer per square, so these are not saved with the puzzle:
+   * keep them in a custom section ({@link setSection}) and set them again after loading.
+   * Pass an empty list to remove a square's alternates.
+   */
+  setAlternateAnswers(index: number, answers: readonly string[]): void {
+    const i = this.#check(index);
+    if (this.#numbering.squares[i]!.isBlock) {
+      throw new PuzError(`Square ${index} is a block and can't have answers`);
+    }
+    if (answers.length === 0) this.#alternates.delete(i);
+    else this.#alternates.set(i, [...new Set(answers.map((a) => a.toUpperCase()))]);
+  }
+
+  /** The extra accepted entries for a square, uppercased. Empty if it has none. */
+  getAlternateAnswers(index: number): readonly string[] {
+    return this.#alternates.get(this.#check(index)) ?? [];
   }
 
   // ---------------------------------------------------------------------------------------
@@ -743,6 +829,7 @@ export class Puzzle {
 
   #isCorrect(i: number): boolean {
     const value = this.#values[i]!.toUpperCase();
+    if (this.#alternates.get(i)?.includes(value)) return true;
     if (value === "") return false;
     return (
       value === this.#solutionAt(i).toUpperCase() || value === this.#raw.solution[i]!.toUpperCase()
